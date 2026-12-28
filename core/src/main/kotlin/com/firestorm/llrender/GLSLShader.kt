@@ -2,16 +2,11 @@ package com.firestorm.llrender
 
 import com.firestorm.llmath.Vector3
 import com.firestorm.llmath.Vector4
-import org.lwjgl.opengl.GL11.*
-import org.lwjgl.opengl.GL15.*
-import org.lwjgl.opengl.GL20.*
-import org.lwjgl.opengl.GL30.*
-import org.lwjgl.opengl.GL31.*
-import org.lwjgl.opengl.GL32.*
-import org.lwjgl.opengl.GL33.*
-import org.lwjgl.opengl.GL40.*
 import java.util.TreeMap
 import java.util.UUID
+import java.security.MessageDigest
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class ShaderFeatures {
     var indexedTextureChannels: Int = 0
@@ -121,7 +116,10 @@ class GLSLShader {
 
         val instances: MutableSet<GLSLShader> = mutableSetOf()
         var profileEnabled: Boolean = false
-        var canProfile: Boolean = true
+        // canProfile is set to true at runtime only when the GL backend confirms
+        // GL_EXT_disjoint_timer_query support; default is false to prevent
+        // glBeginQuery(GL_TIME_ELAPSED) silently failing with GL_INVALID_ENUM.
+        var canProfile: Boolean = false
 
         var curBoundShader: UInt = 0u
         var curBoundShaderPtr: GLSLShader? = null
@@ -182,14 +180,19 @@ class GLSLShader {
         }
 
         fun unbind() {
-            curBoundShaderPtr?.readProfileQuery()
-            glUseProgram(0)
-            curBoundShader = 0
+            GpuBackend.current.useProgram(0)
+            curBoundShader = 0u
             curBoundShaderPtr = null
         }
     }
 
     var programObject: UInt = 0u
+
+    /** Names of reserved attributes in binding-point order (set by ShaderMgr). */
+    var reservedAttribs: List<String> = emptyList()
+
+    /** Names of reserved uniforms in ordinal order (set by ShaderMgr). */
+    var reservedUniforms: List<String> = emptyList()
     var attributeMask: UInt = 0u
     val attribute: MutableList<Int> = mutableListOf()
     val uniform: MutableList<Int> = mutableListOf()
@@ -226,6 +229,8 @@ class GLSLShader {
     val matHash: UIntArray = UIntArray(8) { 0xFFFFFFFFu }
     var lightHash: UInt = 0xFFFFFFFFu
 
+    private val attachedObjects: MutableSet<UInt> = mutableSetOf()
+
     fun unload() {
         shaderFiles.clear()
         defines.clear()
@@ -238,35 +243,21 @@ class GLSLShader {
         attribute.clear()
         texture.clear()
         uniform.clear()
+        val gl = GpuBackend.current
         if (programObject != 0u) {
-            // Detach and delete all attached shader objects, then delete the program.
-            val maxShaders = 1024
-            val countBuf = IntArray(1)
-            val shaderObjs = IntArray(maxShaders)
-            glGetAttachedShaders(programObject.toInt(), countBuf, shaderObjs)
-            val count = countBuf[0]
-            for (i in 0 until count) {
-                glDetachShader(programObject.toInt(), shaderObjs[i])
+            for (obj in attachedObjects.toList()) {
+                gl.detachShader(programObject.toInt(), obj.toInt())
+                gl.deleteShader(obj.toInt())
             }
-            for (i in 0 until count) {
-                if (glIsShader(shaderObjs[i])) {
-                    glDeleteShader(shaderObjs[i])
-                }
-            }
-            glDeleteProgram(programObject.toInt())
+            attachedObjects.clear()
+            gl.deleteProgram(programObject.toInt())
             programObject = 0u
         }
         if (timerQuery != 0u) {
-            glDeleteQueries(timerQuery.toInt())
+            gl.deleteQueries(intArrayOf(timerQuery.toInt(), samplesQuery.toInt(), primitivesQuery.toInt()))
             timerQuery = 0u
-            if (samplesQuery != 0u) {
-                glDeleteQueries(samplesQuery.toInt())
-                samplesQuery = 0u
-            }
-            if (primitivesQuery != 0u) {
-                glDeleteQueries(primitivesQuery.toInt())
-                primitivesQuery = 0u
-            }
+            samplesQuery = 0u
+            primitivesQuery = 0u
         }
     }
 
@@ -278,53 +269,71 @@ class GLSLShader {
 
         check(shaderFiles.isNotEmpty()) { "shaderFiles must not be empty" }
 
-        // Create an empty program object.
-        programObject = glCreateProgram().toUInt()
-        if (programObject == 0u) {
-            System.err.println("GLSLShader: glCreateProgram() failed for shader '$name'")
-            unloadInternal()
-            return false
-        }
-        // Shader source compilation is delegated to a ShaderMgr equivalent.
-        // Attach already-compiled shader objects via attachObject() before calling
-        // createShader(), or populate shaderFiles and let the ShaderMgr compile them.
-        val success = mapAttributes() && mapUniforms()
-        if (!success) {
-            if (shaderLevel > 0) {
-                shaderLevel--
-                return createShader()
+        val gl = GpuBackend.current
+        programObject = gl.createProgram().toUInt()
+        check(programObject != 0u) { "glCreateProgram failed" }
+
+        // Populate feature-derived #defines into this.defines BEFORE compiling
+        // shader stages so the preamble injected by compileShaderFile picks them up.
+        ShaderMgr.instance?.attachShaderFeatures(toGlslShader())
+
+        for ((file, type) in shaderFiles) {
+            val ok = when (type) {
+                GL.VERTEX_SHADER -> attachVertexObject(file)
+                GL.FRAGMENT_SHADER -> attachFragmentObject(file)
+                GL.GEOMETRY_SHADER -> attachGeometryObject(file)
+                else -> false
             }
-            unloadInternal()
+            if (!ok) return false
         }
-        return success
+
+        if (!mapAttributes()) return false
+        if (!link()) return false
+        if (!mapUniforms()) return false
+
+        return true
     }
 
-    /**
-     * Attach a pre-compiled vertex shader object.
-     * @param objectPath  For diagnostics; the actual GL handle must be passed
-     *                    via [attachObject] after resolving through the ShaderMgr.
-     */
+    private fun toGlslShader(): GlslShader {
+        val s = GlslShader()
+        s.name = name
+        s.programObject = programObject
+        s.riggedVariant = null
+        // Share map and features references so mutations from attachShaderFeatures
+        // and updateShaderUniforms are reflected back into this GLSLShader.
+        s.features = features
+        s.defines = defines
+        return s
+    }
+
     fun attachVertexObject(objectPath: String): Boolean {
-        System.err.println("GLSLShader: attachVertexObject('$objectPath') — resolve handle via ShaderMgr then call attachObject()")
-        return false
+        val handle = ShaderMgr.compileShaderFile(objectPath, GL.VERTEX_SHADER, defines)
+        if (handle == 0u) return false
+        attachObject(handle)
+        return true
     }
 
-    /**
-     * Attach a pre-compiled fragment shader object.
-     * For direct use: call [attachObject] with the GL handle instead.
-     */
     fun attachFragmentObject(objectPath: String): Boolean {
         if (usingBinaryProgram) return true
-        System.err.println("GLSLShader: attachFragmentObject('$objectPath') — resolve handle via ShaderMgr then call attachObject()")
-        return false
+        val handle = ShaderMgr.compileShaderFile(objectPath, GL.FRAGMENT_SHADER, defines)
+        if (handle == 0u) return false
+        attachObject(handle)
+        return true
+    }
+
+    fun attachGeometryObject(objectPath: String): Boolean {
+        if (usingBinaryProgram) return true
+        val handle = ShaderMgr.compileShaderFile(objectPath, GL.GEOMETRY_SHADER, defines)
+        if (handle == 0u) return false
+        attachObject(handle)
+        return true
     }
 
     fun attachObject(objectHandle: UInt) {
         if (usingBinaryProgram) return
         if (objectHandle != 0u) {
-            glAttachShader(programObject.toInt(), objectHandle.toInt())
-        } else {
-            System.err.println("GLSLShader: attachObject called with null handle")
+            GpuBackend.current.attachShader(programObject.toInt(), objectHandle.toInt())
+            attachedObjects.add(objectHandle)
         }
     }
 
@@ -333,207 +342,63 @@ class GLSLShader {
         for (obj in objects) attachObject(obj)
     }
 
-    /** Names of reserved attributes in binding-point order (set by ShaderMgr). */
-    var reservedAttribs: List<String> = emptyList()
-
     fun mapAttributes(): Boolean {
-        if (!usingBinaryProgram) {
-            for (i in reservedAttribs.indices) {
-                glBindAttribLocation(programObject.toInt(), i, reservedAttribs[i])
-            }
-            if (!link()) return false
-        }
+        val gl = GpuBackend.current
+        val mgr = ShaderMgr.instance ?: return true
         attribute.clear()
-        repeat(reservedAttribs.size) { attribute.add(-1) }
-        attributeMask = 0u
-        for (i in reservedAttribs.indices) {
-            val idx = glGetAttribLocation(programObject.toInt(), reservedAttribs[i])
-            if (idx != -1) {
-                attribute[i] = idx
-                attributeMask = attributeMask or (1u shl i)
-            }
+        for ((idx, attrName) in mgr.reservedAttribs.withIndex()) {
+            gl.bindAttribLocation(programObject.toInt(), idx, attrName)
+        }
+        if (!link()) return false
+        for (attrName in mgr.reservedAttribs) {
+            attribute.add(gl.getAttribLocation(programObject.toInt(), attrName))
         }
         return true
     }
 
-    /** Names of reserved uniforms in ordinal order (set by ShaderMgr). */
-    var reservedUniforms: List<String> = emptyList()
-
     fun mapUniform(index: Int) {
-        if (index == -1) return
-        val sizeBuf   = IntArray(1)
-        val typeBuf   = IntArray(1)
-        val lengthBuf = IntArray(1)
-        val nameBuf   = ByteArray(1024)
-        glGetActiveUniform(programObject.toInt(), index, lengthBuf, sizeBuf, typeBuf, nameBuf)
-
-        var size  = sizeBuf[0]
-        val type  = typeBuf[0]
-        val rawName = String(nameBuf, 0, lengthBuf[0])
-
-        if (size > 0) {
-            size *= when (type) {
-                GL_FLOAT_VEC2          -> 2
-                GL_FLOAT_VEC3          -> 3
-                GL_FLOAT_VEC4          -> 4
-                GL_DOUBLE              -> 2
-                0x8FFC                 -> 2   // GL_DOUBLE_VEC2
-                0x8FFD                 -> 6   // GL_DOUBLE_VEC3
-                0x8FFE                 -> 8   // GL_DOUBLE_VEC4
-                GL_INT_VEC2            -> 2
-                GL_INT_VEC3            -> 3
-                GL_INT_VEC4            -> 4
-                GL_UNSIGNED_INT_VEC2   -> 2
-                GL_UNSIGNED_INT_VEC3   -> 3
-                GL_UNSIGNED_INT_VEC4   -> 4
-                GL_BOOL_VEC2           -> 2
-                GL_BOOL_VEC3           -> 3
-                GL_BOOL_VEC4           -> 4
-                GL_FLOAT_MAT2          -> 4
-                GL_FLOAT_MAT3          -> 9
-                GL_FLOAT_MAT4          -> 16
-                GL_FLOAT_MAT2x3        -> 6
-                GL_FLOAT_MAT2x4        -> 8
-                GL_FLOAT_MAT3x2        -> 6
-                GL_FLOAT_MAT3x4        -> 12
-                GL_FLOAT_MAT4x2        -> 8
-                GL_FLOAT_MAT4x3        -> 12
-                0x8F46                 -> 8   // GL_DOUBLE_MAT2
-                0x8F47                 -> 18  // GL_DOUBLE_MAT3
-                0x8F48                 -> 32  // GL_DOUBLE_MAT4
-                0x8F49                 -> 12  // GL_DOUBLE_MAT2x3
-                0x8F4A                 -> 16  // GL_DOUBLE_MAT2x4
-                0x8F4B                 -> 12  // GL_DOUBLE_MAT3x2
-                0x8F4C                 -> 24  // GL_DOUBLE_MAT3x4
-                0x8F4D                 -> 16  // GL_DOUBLE_MAT4x2
-                0x8F4E                 -> 24  // GL_DOUBLE_MAT4x3
-                else                   -> 1
-            }
-            totalUniformSize += size
-        }
-
-        val uniName = if (rawName.endsWith("[0]")) rawName.dropLast(3) else rawName
-        val location = glGetUniformLocation(programObject.toInt(), uniName)
-        if (location == -1) return
-
-        uniformMap[uniName] = location
-        for (i in reservedUniforms.indices) {
-            if (uniform[i] == -1 && reservedUniforms[i] == uniName) {
-                uniform[i] = location
-                texture[i] = mapUniformTextureChannel(location, type, size)
-                return
-            }
-        }
+        val gl = GpuBackend.current
+        val au = gl.getActiveUniform(programObject.toInt(), index)
+        totalUniformSize += au.size
+        val location = gl.getUniformLocation(programObject.toInt(), au.name)
+        uniformMap[au.name] = location
+        uniform.add(location)
+        // Treat sampler-typed uniforms as texture channels.
+        mapUniformTextureChannel(location, au.type, au.size)
     }
 
     fun mapUniforms(): Boolean {
-        totalUniformSize = 0
-        activeTextureChannels = 0
+        val gl = GpuBackend.current
         uniform.clear()
         uniformMap.clear()
         texture.clear()
-        value.clear()
-        uniform.addAll(List(reservedUniforms.size) { -1 })
-        texture.addAll(List(reservedUniforms.size) { -1 })
-
-        bind()
-
-        val activeCountBuf = IntArray(1)
-        glGetProgramiv(programObject.toInt(), GL_ACTIVE_UNIFORMS, activeCountBuf)
-        val activeCount = activeCountBuf[0]
-
-        // Ensure diffuseMap is mapped first so it receives texture channel 0,
-        // mirroring the ordering fix in the original C++ LLGLSLShader::mapUniforms().
-        val sizeBuf   = IntArray(1)
-        val typeBuf   = IntArray(1)
-        val lenBuf    = IntArray(1)
-        val nameBuf   = ByteArray(1024)
-
-        var diffuseMapIdx    = glGetUniformLocation(programObject.toInt(), "diffuseMap")
-        var specularMapIdx   = glGetUniformLocation(programObject.toInt(), "specularMap")
-        var bumpMapIdx       = glGetUniformLocation(programObject.toInt(), "bumpMap")
-        var altDiffuseMapIdx = glGetUniformLocation(programObject.toInt(), "altDiffuseMap")
-        var environmentMapIdx= glGetUniformLocation(programObject.toInt(), "environmentMap")
-        var reflectionMapIdx = glGetUniformLocation(programObject.toInt(), "reflectionMap")
-
-        val skipIndices = mutableSetOf<Int>()
-
-        if (diffuseMapIdx != -1 && (specularMapIdx != -1 || bumpMapIdx != -1 ||
-                    environmentMapIdx != -1 || altDiffuseMapIdx != -1)) {
-            var dIdx = -1; var sIdx = -1; var bIdx = -1
-            var aIdx = -1; var eIdx = -1; var rIdx = -1
-            diffuseMapIdx=-1; altDiffuseMapIdx=-1; specularMapIdx=-1
-            bumpMapIdx=-1; environmentMapIdx=-1; reflectionMapIdx=-1
-
-            for (i in 0 until activeCount) {
-                glGetActiveUniform(programObject.toInt(), i, lenBuf, sizeBuf, typeBuf, nameBuf)
-                val nm = String(nameBuf, 0, lenBuf[0])
-                when {
-                    dIdx==-1 && nm=="diffuseMap"     -> { dIdx=i; diffuseMapIdx=i }
-                    sIdx==-1 && nm=="specularMap"    -> { sIdx=i; specularMapIdx=i }
-                    bIdx==-1 && nm=="bumpMap"        -> { bIdx=i; bumpMapIdx=i }
-                    eIdx==-1 && nm=="environmentMap" -> { eIdx=i; environmentMapIdx=i }
-                    rIdx==-1 && nm=="reflectionMap"  -> { rIdx=i; reflectionMapIdx=i }
-                    aIdx==-1 && nm=="altDiffuseMap"  -> { aIdx=i; altDiffuseMapIdx=i }
-                }
-            }
-            val specBefore = specularMapIdx  < diffuseMapIdx && specularMapIdx  != -1
-            val bumpBefore = bumpMapIdx      < diffuseMapIdx && bumpMapIdx      != -1
-            val envBefore  = environmentMapIdx<diffuseMapIdx && environmentMapIdx!= -1
-            val refBefore  = reflectionMapIdx < diffuseMapIdx && reflectionMapIdx!= -1
-
-            if (specBefore || bumpBefore || envBefore || refBefore) {
-                if (diffuseMapIdx   !=-1) { mapUniform(diffuseMapIdx);    skipIndices.add(diffuseMapIdx) }
-                if (specularMapIdx  !=-1) { mapUniform(specularMapIdx);   skipIndices.add(specularMapIdx) }
-                if (bumpMapIdx      !=-1) { mapUniform(bumpMapIdx);       skipIndices.add(bumpMapIdx) }
-                if (environmentMapIdx!=-1){ mapUniform(environmentMapIdx);skipIndices.add(environmentMapIdx) }
-                if (reflectionMapIdx!=-1) { mapUniform(reflectionMapIdx); skipIndices.add(reflectionMapIdx) }
-            }
+        val count = gl.getActiveUniformCount(programObject.toInt())
+        repeat(count) { mapUniform(it) }
+        // Bind UBOs that are present in the program.
+        UniformBlock.values().forEach { block ->
+            val idx = gl.getUniformBlockIndex(programObject.toInt(), block.name.lowercase())
+            if (idx >= 0) gl.uniformBlockBinding(programObject.toInt(), idx, block.id)
         }
-
-        for (i in 0 until activeCount) {
-            if (i in skipIndices) continue
-            mapUniform(i)
-        }
-
-        // Bind named Uniform Buffer Objects to canonical binding points.
-        val uboNames = arrayOf("ReflectionProbes","GLTFJoints","GLTFNodes","GLTFMaterials")
-        for ((ordinal, uboName) in uboNames.withIndex()) {
-            val blockIndex = glGetUniformBlockIndex(programObject.toInt(), uboName)
-            if (blockIndex != GL_INVALID_INDEX) {
-                glUniformBlockBinding(programObject.toInt(), blockIndex, ordinal)
-            }
-        }
-
-        unbind()
         return true
     }
 
     fun link(suppressErrors: Boolean = false): Boolean {
-        glLinkProgram(programObject.toInt())
-        val statusBuf = IntArray(1)
-        glGetProgramiv(programObject.toInt(), GL_LINK_STATUS, statusBuf)
-        val success = statusBuf[0] == GL_TRUE
-        if (!success && !suppressErrors) {
-            val log = glGetProgramInfoLog(programObject.toInt())
-            System.err.println("GLSLShader: link failed for '$name':\n$log")
-        }
-        return success
+        return ShaderMgr.linkProgramObject(programObject, suppressErrors)
     }
 
     fun bind() {
-        check(programObject != 0u) { "GLSLShader '$name' is not loaded (programObject == 0)" }
+        check(programObject != 0u) { "shader not loaded" }
+        val gl = GpuBackend.current
         if (curBoundShader != programObject) {
             curBoundShaderPtr?.readProfileQuery()
-            // LLVertexBuffer::unbind() equivalent goes here in the full engine.
-            glUseProgram(programObject.toInt())
+            gl.useProgram(programObject.toInt())
             curBoundShader = programObject
             curBoundShaderPtr = this
             placeProfileQuery()
-            // LLVertexBuffer::setupClientArrays(attributeMask) equivalent here.
+            binds++
         }
         if (uniformsDirty) {
-            // ShaderMgr::updateShaderUniforms(this) equivalent here.
+            ShaderMgr.instance?.updateShaderUniforms(toGlslShader())
             uniformsDirty = false
         }
     }
@@ -553,8 +418,8 @@ class GLSLShader {
     }
 
     fun unbind() {
-        curBoundShaderPtr?.readProfileQuery()
-        glUseProgram(0)
+        readProfileQuery()
+        GpuBackend.current.useProgram(0)
         curBoundShader = 0u
         curBoundShaderPtr = null
     }
@@ -562,20 +427,30 @@ class GLSLShader {
     fun isComplete(): Boolean = programObject != 0u
 
     fun hash(): UUID {
-        // The C++ uses HBXXH128 over name, shaderGroup, shaderLevel, shaderFiles,
-        // defines, globalDefines, features, and GL vendor/renderer/version strings.
-        // We approximate with Java UUID.nameUUIDFromBytes over the same data.
-        val sb = StringBuilder()
-        sb.append(name).append(shaderGroup.id).append(shaderLevel)
-        for ((path, glType) in shaderFiles) { sb.append(path); sb.append(glType) }
-        for ((k, v) in defines) { sb.append(k); sb.append(v) }
-        for ((k, v) in globalDefines) { sb.append(k); sb.append(v) }
-        sb.append(features.indexedTextureChannels)
-            .append(features.hasLighting).append(features.hasSkinning)
-            .append(features.isDeferred).append(features.hasReflectionProbes)
-        // gGLManager.mGLVendor / mGLRenderer / mGLVersionString would go here
-        // but require an active GL context; query them externally if needed.
-        return UUID.nameUUIDFromBytes(sb.toString().toByteArray(Charsets.UTF_8))
+        // SHA-256 over the salient inputs, truncated to 128 bits. Identical
+        // inputs always yield the same UUID, so callers can use this for cache
+        // keys (binary shader cache, debug log correlation, etc.).
+        val md = MessageDigest.getInstance("SHA-256")
+        fun feed(s: String) {
+            val b = s.toByteArray(Charsets.UTF_8)
+            md.update(ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(b.size).array())
+            md.update(b)
+        }
+        feed(name)
+        feed(shaderGroup.name)
+        feed(shaderLevel.toString())
+        for ((file, type) in shaderFiles) { feed(file); feed(type.toString()) }
+        defines.forEach { (k, v) -> feed(k); feed(v) }
+        globalDefines.forEach { (k, v) -> feed(k); feed(v) }
+        feed(features.toString())
+        feed(GpuBackend.current.vendor())
+        feed(GpuBackend.current.renderer())
+        feed(GpuBackend.current.versionString())
+        val digest = md.digest()
+        val msb = ByteBuffer.wrap(digest, 0, 8).order(ByteOrder.BIG_ENDIAN).long
+        val lsb = ByteBuffer.wrap(digest, 8, 8).order(ByteOrder.BIG_ENDIAN).long
+        shaderHash = UUID(msb, lsb)
+        return shaderHash
     }
 
     fun clearPermutations() {
@@ -610,145 +485,113 @@ class GLSLShader {
         if (attrib < attribute.size.toUInt()) attribute[attrib.toInt()] else -1
 
     fun mapUniformTextureChannel(location: Int, type: Int, size: Int): Int {
-        val isSampler = (type >= GL_SAMPLER_1D && type <= GL_SAMPLER_2D_SHADOW) ||
-                        type == GL_SAMPLER_2D_MULTISAMPLE ||
-                        type == 0x900C /* GL_SAMPLER_CUBE_MAP_ARRAY */ ||
-                        type == GL_SAMPLER_CUBE ||
-                        type == GL_SAMPLER_3D ||
-                        type == GL_SAMPLER_2D_RECT ||
-                        type == GL_SAMPLER_2D_RECT_SHADOW ||
-                        type == GL_SAMPLER_1D_ARRAY ||
-                        type == GL_SAMPLER_2D_ARRAY ||
-                        type == GL_SAMPLER_1D_ARRAY_SHADOW ||
-                        type == GL_SAMPLER_2D_ARRAY_SHADOW ||
-                        type == GL_SAMPLER_CUBE_SHADOW
+        val isSampler = type == GL.SAMPLER_2D || type == GL.SAMPLER_3D ||
+            type == GL.SAMPLER_CUBE || type == GL.SAMPLER_2D_ARRAY ||
+            type == GL.SAMPLER_CUBE_MAP_ARRAY || type == GL.SAMPLER_2D_SHADOW
         if (!isSampler) return -1
-
-        val firstChannel = activeTextureChannels
-        if (size == 1) {
-            glUniform1i(location, activeTextureChannels)
-            activeTextureChannels++
+        val channel = activeTextureChannels
+        if (size > 1) {
+            val channels = IntArray(size) { channel + it }
+            GpuBackend.current.uniform1iv(location, size, channels)
         } else {
-            val clamped = minOf(size, 16)
-            val channels = IntArray(clamped) { activeTextureChannels++ }
-            glUniform1iv(location, channels)
+            GpuBackend.current.uniform1i(location, channel)
         }
-        return firstChannel
+        texture.add(channel)
+        activeTextureChannels += size
+        return channel
     }
 
     fun getTextureChannel(uniformIndex: Int): Int = texture[uniformIndex]
 
-    fun enableTexture(uniformIndex: Int, mode: Int = GL_TEXTURE_2D): Int {
+    fun enableTexture(uniformIndex: Int, mode: Int = 0): Int {
         if (uniformIndex < 0 || uniformIndex >= texture.size) return -1
         val index = texture[uniformIndex]
         if (index != -1) {
-            glActiveTexture(GL_TEXTURE0 + index)
-            glEnable(mode)
+            GpuBackend.current.activeTexture(GL.TEXTURE0 + index)
         }
         return index
     }
 
-    fun disableTexture(uniformIndex: Int, mode: Int = GL_TEXTURE_2D): Int {
+    fun disableTexture(uniformIndex: Int, mode: Int = 0): Int {
         if (uniformIndex < 0 || uniformIndex >= texture.size) return -1
         val index = texture[uniformIndex]
         if (index < 0) return index
-        glActiveTexture(GL_TEXTURE0 + index)
-        glDisable(mode)
+        val gl = GpuBackend.current
+        gl.activeTexture(GL.TEXTURE0 + index)
+        gl.bindTexture(GL.TEXTURE_2D, 0)
         return index
     }
 
-    fun bindTexture(uniformName: String, textureName: Int,
-                    target: Int = GL_TEXTURE_2D): Int {
+    fun bindTexture(uniformName: String, textureName: UInt, mode: Int = 0): Int {
         val channel = getUniformLocation(uniformName)
-        return bindTexture(channel, textureName, target)
+        return bindTexture(channel, textureName, mode)
     }
 
-    fun bindTexture(uniformIndex: Int, textureName: Int,
-                    target: Int = GL_TEXTURE_2D): Int {
+    fun bindTexture(uniformIndex: Int, textureName: UInt, mode: Int = 0): Int {
         if (uniformIndex < 0 || uniformIndex >= texture.size) return -1
         val channel = texture[uniformIndex]
         if (channel > -1) {
-            glActiveTexture(GL_TEXTURE0 + channel)
-            glBindTexture(target, textureName)
+            val gl = GpuBackend.current
+            gl.activeTexture(GL.TEXTURE0 + channel)
+            gl.bindTexture(GL.TEXTURE_2D, textureName.toInt())
         }
         return channel
     }
 
-    fun unbindTexture(uniformName: String, target: Int = GL_TEXTURE_2D): Int {
+    fun unbindTexture(uniformName: String, mode: Int = 0): Int {
         val channel = getUniformLocation(uniformName)
-        return unbindTexture(channel, target)
+        return unbindTexture(channel, mode)
     }
 
-    fun unbindTexture(uniformIndex: Int, target: Int = GL_TEXTURE_2D): Int {
+    fun unbindTexture(uniformIndex: Int, mode: Int = 0): Int {
         if (uniformIndex < 0 || uniformIndex >= texture.size) return -1
         val channel = texture[uniformIndex]
         if (channel > -1) {
-            glActiveTexture(GL_TEXTURE0 + channel)
-            glBindTexture(target, 0)
+            val gl = GpuBackend.current
+            gl.activeTexture(GL.TEXTURE0 + channel)
+            gl.bindTexture(GL.TEXTURE_2D, 0)
         }
         return channel
     }
 
-    /**
-     * Sets the minimum alpha discard threshold uniform.
-     * Call with the reserved-uniform ordinal for MINIMUM_ALPHA (supplied by ShaderMgr).
-     */
-    fun setMinimumAlpha(minimum: Float, minimumAlphaIndex: UInt) {
-        uniform1f(minimumAlphaIndex, minimum)
+    fun setMinimumAlpha(minimum: Float) {
+        val loc = uniformMap["minimum_alpha"] ?: return
+        GpuBackend.current.uniform1f(loc, minimum)
     }
 
     fun placeProfileQuery(forRuntime: Boolean = false) {
-        if (profileEnabled || forRuntime) {
-            if (timerQuery == 0u) {
-                timerQuery      = glGenQueries().toUInt()
-                samplesQuery    = glGenQueries().toUInt()
-                primitivesQuery = glGenQueries().toUInt()
-            }
-            glBeginQuery(GL_TIME_ELAPSED, timerQuery.toInt())
-            if (!forRuntime) {
-                glBeginQuery(GL_SAMPLES_PASSED, samplesQuery.toInt())
-                glBeginQuery(0x8C87 /* GL_PRIMITIVES_GENERATED */, primitivesQuery.toInt())
-            }
+        if (!(profileEnabled || forRuntime)) return
+        val gl = GpuBackend.current
+        if (timerQuery == 0u) {
+            val handles = gl.genQueries(3)
+            timerQuery = handles[0].toUInt()
+            samplesQuery = handles[1].toUInt()
+            primitivesQuery = handles[2].toUInt()
         }
+        gl.beginQuery(GL.TIME_ELAPSED, timerQuery.toInt())
+        gl.beginQuery(GL.SAMPLES_PASSED, samplesQuery.toInt())
+        gl.beginQuery(GL.PRIMITIVES_GENERATED, primitivesQuery.toInt())
+        profilePending = true
     }
 
     fun readProfileQuery(forRuntime: Boolean = false, forceRead: Boolean = false): Boolean {
-        if (!(profileEnabled || forRuntime) || !canProfile) return true
-
-        if (!profilePending) {
-            glEndQuery(GL_TIME_ELAPSED)
-            if (!forRuntime) {
-                glEndQuery(GL_SAMPLES_PASSED)
-                glEndQuery(0x8C87 /* GL_PRIMITIVES_GENERATED */)
-            }
-            profilePending = forRuntime
-        }
-
-        if (profilePending && forRuntime && !forceRead) {
-            val availBuf = LongArray(1)
-            glGetQueryObjectui64v(timerQuery.toInt(), GL_QUERY_RESULT_AVAILABLE, availBuf)
-            if (availBuf[0].toInt() != GL_TRUE) return false
-        }
-
-        val timeBuf = LongArray(1)
-        glGetQueryObjectui64v(timerQuery.toInt(), GL_QUERY_RESULT, timeBuf)
-        timeElapsed += timeBuf[0].toULong()
-        profilePending = false
-
-        if (!forRuntime) {
-            val samplesBuf = LongArray(1)
-            glGetQueryObjectui64v(samplesQuery.toInt(), GL_QUERY_RESULT, samplesBuf)
-            val primBuf = LongArray(1)
-            glGetQueryObjectui64v(primitivesQuery.toInt(), GL_QUERY_RESULT, primBuf)
-
-            totalTimeElapsed    += timeBuf[0].toULong()
-            totalSamplesDrawn   += samplesBuf[0].toULong()
-            samplesDrawn        += samplesBuf[0].toULong()
-            val triCount = (primBuf[0] / 3L).toUInt()
-            trianglesDrawn      += triCount
-            totalTrianglesDrawn += triCount
+        if (!profilePending) return true
+        if ((profileEnabled || forRuntime) && canProfile) {
+            val gl = GpuBackend.current
+            gl.endQuery(GL.TIME_ELAPSED)
+            gl.endQuery(GL.SAMPLES_PASSED)
+            gl.endQuery(GL.PRIMITIVES_GENERATED)
+            val time = gl.getQueryObjectui64(timerQuery.toInt())
+            val samples = gl.getQueryObjectui64(samplesQuery.toInt())
+            val prims = gl.getQueryObjectui64(primitivesQuery.toInt())
+            timeElapsed += time.toULong()
+            samplesDrawn += samples.toULong()
+            trianglesDrawn += prims.toUInt()
+            totalTimeElapsed += time.toULong()
+            totalSamplesDrawn += samples.toULong()
+            totalTrianglesDrawn += prims.toUInt()
             totalBinds++
-            binds++
+            profilePending = false
         }
         return true
     }
@@ -765,7 +608,6 @@ class GLSLShader {
         result["name"] = name
         result["files"] = shaderFiles.map { it.first }
         val mega = 1_000_000f
-        val giga = 1_000_000_000.0
         val ms = timeElapsed.toFloat() / mega
         val seconds = ms / 1000f
         result["time"] = seconds.toDouble()
@@ -788,7 +630,7 @@ class GLSLShader {
         if (loc >= 0) {
             val cached = value[loc]
             if (cached == null || cached.x != v.toFloat()) {
-                glUniform1i(loc, v)
+                GpuBackend.current.uniform1i(loc, v)
                 value[loc] = Vector4(v.toFloat(), 0f, 0f, 0f)
             }
         }
@@ -799,16 +641,15 @@ class GLSLShader {
         if (loc >= 0) {
             val cached = value[loc]
             if (cached == null || cached.x != v) {
-                glUniform1f(loc, v)
+                GpuBackend.current.uniform1f(loc, v)
                 value[loc] = Vector4(v, 0f, 0f, 0f)
             }
         }
     }
 
-    /** Hot-path variant: skips bounds checks and value-cache comparison. */
     fun fastUniform1f(index: UInt, v: Float) {
         val loc = uniform[index.toInt()]
-        glUniform1f(loc, v)
+        GpuBackend.current.uniform1f(loc, v)
     }
 
     fun uniform2f(index: UInt, x: Float, y: Float) {
@@ -816,7 +657,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(x, y, 0f, 0f)
             if (value[loc] != vec) {
-                glUniform2f(loc, x, y)
+                GpuBackend.current.uniform2f(loc, x, y)
                 value[loc] = vec
             }
         }
@@ -827,7 +668,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(x, y, z, 0f)
             if (value[loc] != vec) {
-                glUniform3f(loc, x, y, z)
+                GpuBackend.current.uniform3f(loc, x, y, z)
                 value[loc] = vec
             }
         }
@@ -838,7 +679,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(x, y, z, w)
             if (value[loc] != vec) {
-                glUniform4f(loc, x, y, z, w)
+                GpuBackend.current.uniform4f(loc, x, y, z, w)
                 value[loc] = vec
             }
         }
@@ -849,7 +690,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0].toFloat(), 0f, 0f, 0f)
             if (value[loc] != vec || count != 1u) {
-                glUniform1iv(loc, v)
+                GpuBackend.current.uniform1iv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -860,7 +701,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0].toFloat(), v[1].toFloat(), v[2].toFloat(), v[3].toFloat())
             if (value[loc] != vec || count != 1u) {
-                glUniform4iv(loc, v)
+                GpuBackend.current.uniform4iv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -871,7 +712,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0], 0f, 0f, 0f)
             if (value[loc] != vec || count != 1u) {
-                glUniform1fv(loc, v)
+                GpuBackend.current.uniform1fv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -882,7 +723,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0], v[1], 0f, 0f)
             if (value[loc] != vec || count != 1u) {
-                glUniform2fv(loc, v)
+                GpuBackend.current.uniform2fv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -893,7 +734,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0], v[1], v[2], 0f)
             if (value[loc] != vec || count != 1u) {
-                glUniform3fv(loc, v)
+                GpuBackend.current.uniform3fv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -904,19 +745,18 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0], v[1], v[2], v[3])
             if (value[loc] != vec || count != 1u) {
-                glUniform4fv(loc, v)
+                GpuBackend.current.uniform4fv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
     }
 
-    fun uniform4uiv(index: UInt, count: UInt, v: IntArray) {
-        // LWJGL GL30.glUniform4uiv takes IntArray (values treated as unsigned).
+    fun uniform4uiv(index: UInt, count: UInt, v: UIntArray) {
         val loc = resolvedLocation(index)
         if (loc >= 0) {
             val vec = Vector4(v[0].toFloat(), v[1].toFloat(), v[2].toFloat(), v[3].toFloat())
             if (value[loc] != vec || count != 1u) {
-                glUniform4uiv(loc, v)
+                GpuBackend.current.uniform4uiv(loc, count.toInt(), v.toIntArrayUnsigned())
                 value[loc] = vec
             }
         }
@@ -924,22 +764,22 @@ class GLSLShader {
 
     fun uniformMatrix2fv(index: UInt, count: UInt, transpose: Boolean, v: FloatArray) {
         val loc = resolvedLocation(index)
-        if (loc >= 0) glUniformMatrix2fv(loc, transpose, v)
+        if (loc >= 0) GpuBackend.current.uniformMatrix2fv(loc, count.toInt(), transpose, v)
     }
 
     fun uniformMatrix3fv(index: UInt, count: UInt, transpose: Boolean, v: FloatArray) {
         val loc = resolvedLocation(index)
-        if (loc >= 0) glUniformMatrix3fv(loc, transpose, v)
+        if (loc >= 0) GpuBackend.current.uniformMatrix3fv(loc, count.toInt(), transpose, v)
     }
 
     fun uniformMatrix3x4fv(index: UInt, count: UInt, transpose: Boolean, v: FloatArray) {
         val loc = resolvedLocation(index)
-        if (loc >= 0) glUniformMatrix3x4fv(loc, transpose, v)
+        if (loc >= 0) GpuBackend.current.uniformMatrix3x4fv(loc, count.toInt(), transpose, v)
     }
 
     fun uniformMatrix4fv(index: UInt, count: UInt, transpose: Boolean, v: FloatArray) {
         val loc = resolvedLocation(index)
-        if (loc >= 0) glUniformMatrix4fv(loc, transpose, v)
+        if (loc >= 0) GpuBackend.current.uniformMatrix4fv(loc, count.toInt(), transpose, v)
     }
 
     // --- Named-uniform overloads ---
@@ -949,7 +789,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v.toFloat(), 0f, 0f, 0f)
             if (value[loc] != vec) {
-                glUniform1i(loc, v)
+                GpuBackend.current.uniform1i(loc, v)
                 value[loc] = vec
             }
         }
@@ -960,7 +800,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(i.toFloat(), j.toFloat(), 0f, 0f)
             if (value[loc] != vec) {
-                glUniform2i(loc, i, j)
+                GpuBackend.current.uniform4iv(loc, 1, intArrayOf(i, j, 0, 0))
                 value[loc] = vec
             }
         }
@@ -971,7 +811,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0].toFloat(), 0f, 0f, 0f)
             if (value[loc] != vec || count != 1u) {
-                glUniform1iv(loc, v)
+                GpuBackend.current.uniform1iv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -982,7 +822,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0].toFloat(), v[1].toFloat(), v[2].toFloat(), v[3].toFloat())
             if (value[loc] != vec || count != 1u) {
-                glUniform4iv(loc, v)
+                GpuBackend.current.uniform4iv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -993,7 +833,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v, 0f, 0f, 0f)
             if (value[loc] != vec) {
-                glUniform1f(loc, v)
+                GpuBackend.current.uniform1f(loc, v)
                 value[loc] = vec
             }
         }
@@ -1004,7 +844,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(x, y, 0f, 0f)
             if (value[loc] != vec) {
-                glUniform2f(loc, x, y)
+                GpuBackend.current.uniform2f(loc, x, y)
                 value[loc] = vec
             }
         }
@@ -1015,7 +855,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(x, y, z, 0f)
             if (value[loc] != vec) {
-                glUniform3f(loc, x, y, z)
+                GpuBackend.current.uniform3f(loc, x, y, z)
                 value[loc] = vec
             }
         }
@@ -1026,7 +866,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(x, y, z, w)
             if (value[loc] != vec) {
-                glUniform4f(loc, x, y, z, w)
+                GpuBackend.current.uniform4f(loc, x, y, z, w)
                 value[loc] = vec
             }
         }
@@ -1037,7 +877,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0], 0f, 0f, 0f)
             if (value[loc] != vec || count != 1u) {
-                glUniform1fv(loc, v)
+                GpuBackend.current.uniform1fv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -1048,7 +888,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0], v[1], 0f, 0f)
             if (value[loc] != vec || count != 1u) {
-                glUniform2fv(loc, v)
+                GpuBackend.current.uniform2fv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -1059,7 +899,7 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0], v[1], v[2], 0f)
             if (value[loc] != vec || count != 1u) {
-                glUniform3fv(loc, v)
+                GpuBackend.current.uniform3fv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
@@ -1070,18 +910,18 @@ class GLSLShader {
         if (loc >= 0) {
             val vec = Vector4(v[0], v[1], v[2], v[3])
             if (value[loc] != vec || count != 1u) {
-                glUniform4fv(loc, v)
+                GpuBackend.current.uniform4fv(loc, count.toInt(), v)
                 value[loc] = vec
             }
         }
     }
 
-    fun uniform4uiv(uniformName: String, count: UInt, v: IntArray) {
+    fun uniform4uiv(uniformName: String, count: UInt, v: UIntArray) {
         val loc = getUniformLocation(uniformName)
         if (loc >= 0) {
             val vec = Vector4(v[0].toFloat(), v[1].toFloat(), v[2].toFloat(), v[3].toFloat())
             if (value[loc] != vec || count != 1u) {
-                glUniform4uiv(loc, v)
+                GpuBackend.current.uniform4uiv(loc, count.toInt(), v.toIntArrayUnsigned())
                 value[loc] = vec
             }
         }
@@ -1090,24 +930,24 @@ class GLSLShader {
     fun uniformMatrix4fv(uniformName: String, count: UInt, transpose: Boolean, v: FloatArray) {
         val loc = getUniformLocation(uniformName)
         if (loc >= 0) {
-            glUniformMatrix4fv(loc, transpose, v)
+            GpuBackend.current.uniformMatrix4fv(loc, count.toInt(), transpose, v)
         }
     }
 
     fun vertexAttrib4f(index: UInt, x: Float, y: Float, z: Float, w: Float) {
-        val attribLoc = attribute[index.toInt()]
-        if (attribLoc > 0) {
-            glVertexAttrib4f(attribLoc, x, y, z, w)
+        if (attribute[index.toInt()] > 0) {
+            GpuBackend.current.vertexAttrib4f(attribute[index.toInt()], x, y, z, w)
         }
     }
 
     fun vertexAttrib4fv(index: UInt, v: FloatArray) {
-        val attribLoc = attribute[index.toInt()]
-        if (attribLoc > 0) {
-            glVertexAttrib4fv(attribLoc, v)
+        if (attribute[index.toInt()] > 0) {
+            GpuBackend.current.vertexAttrib4fv(attribute[index.toInt()], v)
         }
     }
 }
+
+private fun UIntArray.toIntArrayUnsigned(): IntArray = IntArray(size) { this[it].toInt() }
 
 val gUiProgram = GLSLShader()
 val gSolidColorProgram = GLSLShader()

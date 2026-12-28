@@ -73,6 +73,8 @@ abstract class LLThread(var name: String) {
 
     fun wakeLocked() = runCondition.signal()
 
+    protected fun shouldRun(): Boolean = status != Status.QUITTING
+
     private fun shouldSleep(): Boolean =
         (status == Status.RUNNING) && (paused || !runCondition())
 

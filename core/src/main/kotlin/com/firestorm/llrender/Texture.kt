@@ -50,6 +50,10 @@ class Texture(
     }
 
     var boostLevel: BoostLevel = BoostLevel.NONE
+
+    fun setBoostLevel(level: BoostLevel) {
+        boostLevel = level
+    }
     var textureState: TextureState = TextureState.ACTIVE
     var missingAsset: Boolean = false
 
@@ -59,18 +63,26 @@ class Texture(
     fun isValid(): Boolean = textureId != LLUUID.NULL && width > 0 && height > 0
     fun isMissingAsset(): Boolean = missingAsset
 
-    fun bind(stage: Int) { /* no-op */ }
-    fun unbind(stage: Int) { /* no-op */ }
+    /** GL texture name; assigned when the asset is uploaded. */
+    var glName: Int = 0
+
+    fun bind(stage: Int) {
+        val gl = GpuBackend.current
+        gl.activeTexture(GL.TEXTURE0 + stage)
+        gl.bindTexture(GL.TEXTURE_2D, glName)
+    }
+
+    fun unbind(stage: Int) {
+        val gl = GpuBackend.current
+        gl.activeTexture(GL.TEXTURE0 + stage)
+        gl.bindTexture(GL.TEXTURE_2D, 0)
+    }
 
     fun getWidth(discard: Int = 0): Int =
         if (discard <= 0) width else discardWidths.getOrDefault(discard, width shr discard)
 
     fun getHeight(discard: Int = 0): Int =
         if (discard <= 0) height else discardHeights.getOrDefault(discard, height shr discard)
-
-    fun setBoostLevel(level: BoostLevel) {
-        boostLevel = level
-    }
 
     fun setDiscardSize(discard: Int, w: Int, h: Int) {
         discardWidths[discard] = w

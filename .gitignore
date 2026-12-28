@@ -1,5 +1,8 @@
 .gradle/
-build/
+/build/
+/app/build/
+/core/build/
+/abuse-report/build/
 *.class
 *.jar
 !gradle/wrapper/gradle-wrapper.jar

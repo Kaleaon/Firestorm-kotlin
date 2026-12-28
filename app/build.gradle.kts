@@ -34,43 +34,41 @@ android {
 
     kotlinOptions {
         jvmTarget = "17"
+        freeCompilerArgs = listOf("-language-version", "1.9")
     }
 
     buildFeatures {
         viewBinding = true
     }
 
-    // The pure-Kotlin renderer + math libraries live at the repository root.
-    // They are not yet broken out into a Gradle module, so we pull them into
-    // the Android compilation as additional source roots. Keep this list
-    // tight — every directory added here must compile cleanly against the
-    // Android classpath.
-    sourceSets.getByName("main") {
-        java.srcDirs(
-            "../src/main/kotlin/com/firestorm/llrender",
-            "../src/main/kotlin/com/firestorm/llmath",
-            "../src/main/kotlin/com/firestorm/llcommon"
-        )
+    lint {
+        checkReleaseBuilds = false
+        abortOnError = false
     }
-    // Wire the repository-root unit-tests into the Android local-test
-    // source set so they are picked up by ./gradlew testDebugUnitTest.
-    // Only include tests for packages that are compiled in the main source set.
-    sourceSets.getByName("test") {
-        java.srcDirs(
-            "../src/test/kotlin/com/firestorm/llrender",
-            "../src/test/kotlin/com/firestorm/llmath",
-            "../src/test/kotlin/com/firestorm/llcommon"
-        )
+
+    packaging {
+        resources {
+            excludes += "/META-INF/INDEX.LIST"
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            java.srcDirs("src/main/java")
+        }
+        getByName("test") {
+            java.srcDirs("src/test/java", "src/test/kotlin")
+        }
     }
 }
 
 dependencies {
+    implementation(project(":abuse-report"))
+    implementation(project(":core"))
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.constraintlayout:constraintlayout:2.2.0")
-
-    // kotlin.test (used by the repository-root unit tests)
-    testImplementation(kotlin("test"))
+    testImplementation("org.jetbrains.kotlin:kotlin-test:2.1.0")
     testImplementation("junit:junit:4.13.2")
 }

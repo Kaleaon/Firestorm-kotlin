@@ -119,5 +119,13 @@ class CircuitDataTest {
 
         assertEquals(1L, circuit.packetsReceived)
         assertTrue(circuit.lastPacketInTimeMs >= initialTime)
+import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.Assertions.assertEquals
+    fun nextPacketOutIdWrapAround() {
+        val circuit = CircuitData(Host(0u, 0.toUShort()))
+        // UInt is represented as int in JVM
+        field.set(circuit, -1) // UInt.MAX_VALUE corresponds to -1 in Int
+        val result = circuit.nextPacketOutId()
+        assertEquals(1u, result)
     }
 }
